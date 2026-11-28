@@ -34,22 +34,23 @@ const paise = t => {
   return m ? Math.round(Number(m[0]) * 100) : null;
 };
 
+const MAX_ORDER_PAISE = 1000000 * 100;
+
 function parseDate(text) {
-  let m = text.match(/(?:(?:placed|ordered|delivered|arrived|returned)\s*(?:on)?|by)[:\s]*(?:(?:mon|tue|wed|thu|fri|sat|sun),?\s*)?([0-9]{1,2}\s+[a-z]{3,9},?\s+[0-9]{4}|[a-z]{3,9}\s+[0-9]{1,2},?\s+[0-9]{4})/i);
+  const m = text.match(
+    /(?:(?:placed|ordered|delivered|arrived|returned|cancelled|refunded|shipped|packed)\s*(?:on)?|by)[:\s]*(?:(?:mon|tue|wed|thu|fri|sat|sun),?\s*)?([0-9]{1,2}\s+[a-z]{3,9}(?:,?\s+[0-9]{4})?|[a-z]{3,9}\s+[0-9]{1,2}(?:,?\s+[0-9]{4})?)/i
+  );
   if (m) {
-    const ts = Date.parse(m[1].replace(',', ''));
-    if (Number.isFinite(ts)) return { placedAt: ts, confidence: 'high' };
-  }
-  m = text.match(/(?:(?:placed|ordered|delivered|arrived|returned)\s*(?:on)?|by)[:\s]*(?:(?:mon|tue|wed|thu|fri|sat|sun),?\s*)?([a-z]{3,9}\s+[0-9]{1,2}|[0-9]{1,2}\s+[a-z]{3,9})/i);
-  if (m) {
-    const year = new Date().getFullYear();
-    const ts = Date.parse(`${m[1]} ${year}`.replace(',', ''));
+    const raw = m[1].replace(',', '').trim();
+    const hasYear = /\b\d{4}\b/.test(raw);
+    const dateStr = hasYear ? raw : `${raw} ${new Date().getFullYear()}`;
+    const ts = Date.parse(dateStr);
     if (Number.isFinite(ts)) return { placedAt: ts, confidence: 'high' };
   }
   return { placedAt: Date.now(), confidence: 'low' };
 }
 
-function parseCard(text, href) {
+function parseCard(text, href, imgCount = 0) {
   let id = null;
   if (href) {
     try {
@@ -68,15 +69,22 @@ function parseCard(text, href) {
     id = text.match(/order\s*id[:\s]*([A-Z0-9]{8,})/i)?.[1] || null;
   }
 
-  const gross = paise(text.match(/(?:total|amount paid)[:\s]*₹?\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1])
-    ?? paise(text.match(/₹\s*([\d,]+(?:\.\d{1,2})?)/)?.[1]);
+  const rawGross =
+    text.match(/\b(?:total|amount paid)\s*[:\-]?\s*₹\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1]
+    ?? text.match(/₹\s*([\d,]+(?:\.\d{1,2})?)/)?.[1]
+    ?? text.match(/\b(?:total|amount paid)\s*:\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1];
+  const parsedGross = paise(rawGross);
+  const gross = parsedGross != null && parsedGross <= MAX_ORDER_PAISE ? parsedGross : null;
 
   const refund = paise(text.match(/refund(?:ed)?[:\s]*₹?\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1]) ?? 0;
   const { placedAt, confidence } = parseDate(text);
 
+  const itemsMatch = text.match(/\b(\d+)\s+items?\b/i);
+  const itemCount = itemsMatch ? Math.max(1, parseInt(itemsMatch[1], 10)) : Math.max(1, imgCount);
+
   if (!id || gross == null) return null;
 
-  return { orderId: id, gross, refund, placedAt, status: statusOf(text), confidence, sellerSplitCount: 1 };
+  return { orderId: id, gross, refund, placedAt, status: statusOf(text), confidence, sellerSplitCount: 1, itemCount };
 }
 
 function mergeSplits(rawCards) {
@@ -255,4 +263,55 @@ test('parseCard: extracts refund amount from text', () => {
   assert.ok(card);
   assert.equal(card.gross, 150000);
   assert.equal(card.refund, 50000);
+});
+
+// ——— Bug fixes: cancelled date without year, astronomical price cap, itemCount ———
+
+test('parseDate: "Cancelled on Aug 26" (no year) → August 26 of current year, high confidence', () => {
+  const result = parseDate('Cancelled on Aug 26\nYour order has been cancelled');
+  assert.equal(result.confidence, 'high');
+  const d = new Date(result.placedAt);
+  assert.equal(d.getFullYear(), new Date().getFullYear());
+  assert.equal(d.getMonth(), 7); // August = 7
+  assert.equal(d.getDate(), 26);
+});
+
+test('parseCard: rejects astronomical gross amounts > ₹10,00,000 and ignores non-₹ numbers after "Total"', () => {
+  // 1. Unrealistic single-order ₹ amount (> 10,00,000 INR)
+  const overCap = parseCard(
+    'Ad / Glitch Card\n₹18,57,960\nDelivered on Nov 10, 2024',
+    '/order_details?order_id=OD888888888888888888'
+  );
+  assert.equal(overCap, null);
+
+  // 2. Product name containing "Total" followed by a number, with actual ₹ price later
+  const totalInTitle = parseCard(
+    'Total Care 185796 Pack\n₹538\nDelivered on Nov 10, 2024',
+    '/order_details?order_id=OD999999999999999999'
+  );
+  assert.ok(totalInTitle);
+  assert.equal(totalInTitle.gross, 53800);
+});
+
+test('parseCard: extracts itemCount from "N items" text, img count, or defaults to 1', () => {
+  const basket = parseCard(
+    'Minutes Basket · 3 items\n₹499\nDelivered on Nov 15',
+    '/order_details?order_id=OD101010101010101010',
+    1
+  );
+  assert.equal(basket.itemCount, 3);
+
+  const multiImg = parseCard(
+    'Two products\n₹900\nDelivered on Nov 15',
+    '/order_details?order_id=OD202020202020202020',
+    2
+  );
+  assert.equal(multiImg.itemCount, 2);
+
+  const single = parseCard(
+    'Single product\n₹173\nDelivered on Nov 15',
+    '/order_details?order_id=OD303030303030303030',
+    0
+  );
+  assert.equal(single.itemCount, 1);
 });

@@ -23,18 +23,17 @@
     return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
   };
 
+  const MAX_ORDER_PAISE = 1000000 * 100; // ₹10,00,000 INR sanity cap per single order
+
   function parseDate(text) {
-    // With 4-digit year: "Delivered on Nov 27, 2024" or "Ordered on 15 Jan 2024"
-    let m = text.match(/(?:(?:placed|ordered|delivered|arrived|returned)\s*(?:on)?|by)[:\s]*(?:(?:mon|tue|wed|thu|fri|sat|sun),?\s*)?([0-9]{1,2}\s+[a-z]{3,9},?\s+[0-9]{4}|[a-z]{3,9}\s+[0-9]{1,2},?\s+[0-9]{4})/i);
+    const m = text.match(
+      /(?:(?:placed|ordered|delivered|arrived|returned|cancelled|refunded|shipped|packed)\s*(?:on)?|by)[:\s]*(?:(?:mon|tue|wed|thu|fri|sat|sun),?\s*)?([0-9]{1,2}\s+[a-z]{3,9}(?:,?\s+[0-9]{4})?|[a-z]{3,9}\s+[0-9]{1,2}(?:,?\s+[0-9]{4})?)/i
+    );
     if (m) {
-      const ts = Date.parse(m[1].replace(',', ''));
-      if (Number.isFinite(ts)) return { placedAt: ts, confidence: 'high' };
-    }
-    // Without year: "Delivered on Fri Nov 27" or "Delivered on Nov 16"
-    m = text.match(/(?:(?:placed|ordered|delivered|arrived|returned)\s*(?:on)?|by)[:\s]*(?:(?:mon|tue|wed|thu|fri|sat|sun),?\s*)?([a-z]{3,9}\s+[0-9]{1,2}|[0-9]{1,2}\s+[a-z]{3,9})/i);
-    if (m) {
-      const year = new Date().getFullYear();
-      const ts = Date.parse(`${m[1]} ${year}`.replace(',', ''));
+      const raw = m[1].replace(',', '').trim();
+      const hasYear = /\b\d{4}\b/.test(raw);
+      const dateStr = hasYear ? raw : `${raw} ${new Date().getFullYear()}`;
+      const ts = Date.parse(dateStr);
       if (Number.isFinite(ts)) return { placedAt: ts, confidence: 'high' };
     }
     return { placedAt: Date.now(), confidence: 'low' };
@@ -104,15 +103,24 @@
       id = text.match(/order\s*id[:\s]*([A-Z0-9]{8,})/i)?.[1] || null;
     }
 
-    // 2. Gross price: "total/amount paid: ₹..." or plain "₹..."
-    const gross = paise(text.match(/(?:total|amount paid)[:\s]*₹?\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1])
-      ?? paise(text.match(/₹\s*([\d,]+(?:\.\d{1,2})?)/)?.[1]);
+    // 2. Gross price: prefer explicit "Total/Amount Paid ₹..." or "₹...", fallback to "Total: <num>"
+    const rawGross =
+      text.match(/\b(?:total|amount paid)\s*[:\-]?\s*₹\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1]
+      ?? text.match(/₹\s*([\d,]+(?:\.\d{1,2})?)/)?.[1]
+      ?? text.match(/\b(?:total|amount paid)\s*:\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1];
+    const parsedGross = paise(rawGross);
+    const gross = parsedGross != null && parsedGross <= MAX_ORDER_PAISE ? parsedGross : null;
 
     // 3. Refund:
     const refund = paise(text.match(/refund(?:ed)?[:\s]*₹?\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1]) ?? 0;
 
     // 4. Date & confidence:
     const { placedAt, confidence } = parseDate(text);
+
+    // 5. Item count: check explicit "N items", otherwise count product images, default 1
+    const itemsMatch = text.match(/\b(\d+)\s+items?\b/i);
+    const imgCount = typeof card.querySelectorAll === 'function' ? card.querySelectorAll('img').length : 0;
+    const itemCount = itemsMatch ? Math.max(1, parseInt(itemsMatch[1], 10)) : Math.max(1, imgCount);
 
     if (!id || gross == null) {
       errors.push({ code: 'CARD_UNPARSED', snippet: text.slice(0, 120) });
@@ -126,6 +134,7 @@
       placedAt,
       status: statusOf(text),
       confidence,
+      itemCount,
     };
   }
 
@@ -149,9 +158,11 @@
       (prev.status === 'returned' && r.status === 'cancelled');
     if (isReplacementPair) {
       prev.gross = Math.max(prev.gross, r.gross);
+      prev.itemCount = Math.max(prev.itemCount || 1, r.itemCount || 1);
     } else {
       prev.gross += r.gross;
       prev.sellerSplitCount += 1;
+      prev.itemCount = (prev.itemCount || 1) + (r.itemCount || 1);
     }
     prev.refund = Math.max(prev.refund, r.refund);
   }
@@ -173,6 +184,7 @@
       status: r.status,
       counted: r.status !== 'cancelled',
       sellerSplitCount: r.sellerSplitCount,
+      itemCount: r.itemCount || 1,
       source: 'dom',
       confidence: r.confidence,
       scrapedAt: Date.now(),
