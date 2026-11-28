@@ -114,8 +114,6 @@
     // 4. Date & confidence:
     const { placedAt, confidence } = parseDate(text);
 
-    console.log('[SL Debug] Card parsed:', { orderId: id, gross, refund, status: statusOf(text), text: text.slice(0, 100) });
-
     if (!id || gross == null) {
       errors.push({ code: 'CARD_UNPARSED', snippet: text.slice(0, 120) });
       return null;

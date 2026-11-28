@@ -1,8 +1,11 @@
 import { PLATFORMS } from '../shared/constants.js';
 import { rebuildAggregates } from './aggregates.js';
+import { runMigrations } from './db.js';
 import { runFlipkartScan } from './scanner.js';
 
 const AGG = p => `aggregates:${p}`;
+
+runMigrations().catch(e => console.warn('[shopping-ledger] migration failed', e));
 
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.status !== 'complete' || !tab.url) return;

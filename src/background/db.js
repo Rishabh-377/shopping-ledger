@@ -1,6 +1,9 @@
+import { SCHEMA_VERSION } from '../shared/constants.js';
+
 const DB_NAME = 'shopping-ledger';
 const DB_VERSION = 1;
 let dbPromise = null;
+let migrationPromise = null;
 
 export function openDb() {
   if (dbPromise) return dbPromise;
@@ -70,4 +73,62 @@ export async function clearAll() {
     t.oncomplete = () => res();
     t.onerror = () => rej(t.error);
   });
+}
+
+const MIGRATIONS = [
+  {
+    version: 1,
+    up: async ({ ensureDb }) => {
+      // v1 baseline: ensures IndexedDB object stores & indexes exist without altering existing orders.
+      await ensureDb();
+    },
+  },
+];
+
+/**
+ * Checks stored settings.schemaVersion against SCHEMA_VERSION and runs any pending
+ * migrations sequentially while preserving existing orders.
+ */
+export async function runMigrations({
+  storage = globalThis.chrome?.storage?.local,
+  ensureDb = openDb,
+  targetVersion = SCHEMA_VERSION,
+} = {}) {
+  const defaultStorage = globalThis.chrome?.storage?.local;
+  const isDefaultCall = storage === defaultStorage && targetVersion === SCHEMA_VERSION;
+
+  if (migrationPromise && isDefaultCall) {
+    return migrationPromise;
+  }
+
+  const exec = async () => {
+    const { settings = {} } = await storage.get('settings');
+    const storedVersion = settings.schemaVersion ?? 0;
+
+    if (storedVersion >= targetVersion) {
+      return { migrated: false, from: storedVersion, to: storedVersion };
+    }
+
+    for (const step of MIGRATIONS) {
+      if (step.version > storedVersion && step.version <= targetVersion) {
+        await step.up({ ensureDb, storage });
+      }
+    }
+
+    await storage.set({
+      settings: { ...settings, schemaVersion: targetVersion },
+    });
+
+    return { migrated: true, from: storedVersion, to: targetVersion };
+  };
+
+  if (isDefaultCall) {
+    migrationPromise = exec().catch(err => {
+      migrationPromise = null;
+      throw err;
+    });
+    return migrationPromise;
+  }
+
+  return exec();
 }
