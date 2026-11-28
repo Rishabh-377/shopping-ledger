@@ -6,10 +6,10 @@
     [/ready to (ship|dispatch)|out for pickup/i, 'ready_to_dispatch'],
     [/shipped|out for delivery|arriving|on the way/i, 'shipped'],
     [/delivered/i, 'delivered'],
-    [/cancelled/i, 'cancelled'],
     [/return requested/i, 'return_requested'],
-    [/return(ed)? completed|returned/i, 'returned'],
+    [/replacement completed|return(ed)? completed|returned/i, 'returned'],
     [/refund completed|refunded/i, 'refunded'],
+    [/cancelled/i, 'cancelled'],
   ];
   const errors = [];
   const statusOf = t => { for (const [re, s] of STATUS_MAP) if (re.test(t)) return s; return 'placed'; };
