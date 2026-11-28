@@ -3,6 +3,9 @@ h1{font-size:14px;margin:0 0 10px;letter-spacing:.3px}
 .big{font-size:26px;font-weight:700;margin-bottom:2px}
 button{width:100%;margin:6px 0;padding:8px;border-radius:8px;border:0;background:#2f6feb;color:#fff;cursor:pointer}
 button:hover{background:#3b7bf7}
+button.secondary{background:#23252a;border:1px solid #383b42;color:#ddd}
+button.secondary:hover{background:#2d3037}
+.hidden{display:none}
 .muted{opacity:.65}
 .tiny{font-size:10px;margin-top:4px}
 .warn{color:#fbbf24;margin-top:4px}

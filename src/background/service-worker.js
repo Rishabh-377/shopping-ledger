@@ -1,6 +1,6 @@
 import { PLATFORMS } from '../shared/constants.js';
 import { rebuildAggregates } from './aggregates.js';
-import { runMigrations } from './db.js';
+import { getAllOrders, runMigrations } from './db.js';
 import { runFlipkartScan } from './scanner.js';
 
 const AGG = p => `aggregates:${p}`;
@@ -33,6 +33,10 @@ chrome.runtime.onMessage.addListener((msg, _s, sendResponse) => {
         case 'GET_AGGREGATES': {
           const k = AGG(msg.platform);
           return sendResponse({ ok: true, data: (await chrome.storage.local.get(k))[k] ?? null });
+        }
+        case 'GET_ALL_ORDERS': {
+          const orders = await getAllOrders(msg.platform);
+          return sendResponse({ ok: true, data: orders });
         }
         case 'SCAN_START': {
           const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });

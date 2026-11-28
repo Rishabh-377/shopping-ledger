@@ -1,3 +1,5 @@
+import { ordersToCsv } from '../shared/csv.js';
+
 const P = 'flipkart.com';
 const rupees = p => '₹' + ((p || 0) / 100).toLocaleString('en-IN', { maximumFractionDigits: 0 });
 
@@ -5,8 +7,14 @@ async function refresh() {
   const { [`aggregates:${P}`]: agg } = await chrome.storage.local.get(`aggregates:${P}`);
   const { overlayEnabled = {} } = await chrome.storage.local.get('overlayEnabled');
   document.getElementById('overlay-toggle').checked = !!overlayEnabled[P];
+  const exportBtn = document.getElementById('export');
   const el = document.getElementById('summary');
-  if (!agg) { el.textContent = 'No data yet. Run a scan on your Flipkart orders page.'; return; }
+  if (!agg) {
+    exportBtn.classList.add('hidden');
+    el.textContent = 'No data yet. Run a scan on your Flipkart orders page.';
+    return;
+  }
+  exportBtn.classList.toggle('hidden', !(agg.lifetime?.ordersPlaced > 0));
   const net = agg.lifetime.netSpendPaise || 0;
   const gross = agg.lifetime.grossSpendPaise || 0;
   const ref = agg.lifetime.refundPaise || 0;
@@ -44,6 +52,26 @@ document.getElementById('overlay-toggle').addEventListener('change', async (e) =
   const { overlayEnabled = {} } = await chrome.storage.local.get('overlayEnabled');
   overlayEnabled[P] = e.target.checked;
   await chrome.storage.local.set({ overlayEnabled });
+});
+
+document.getElementById('export').addEventListener('click', async () => {
+  const s = document.getElementById('status');
+  const res = await chrome.runtime.sendMessage({ type: 'GET_ALL_ORDERS' });
+  if (!res?.ok) {
+    s.textContent = `Export failed: ${res?.error || 'unknown error'}`;
+    return;
+  }
+  const csv = ordersToCsv(res.data || []);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'shopping-ledger-export.csv';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  s.textContent = `Exported ${res.data?.length || 0} orders to CSV.`;
 });
 
 refresh();
