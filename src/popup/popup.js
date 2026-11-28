@@ -20,6 +20,14 @@ async function refresh() {
 
 document.getElementById('scan').addEventListener('click', async () => {
   const s = document.getElementById('status');
+  const hasPermission = await chrome.permissions.contains({ origins: ['https://www.flipkart.com/*'] });
+  if (!hasPermission) {
+    const granted = await chrome.permissions.request({ origins: ['https://www.flipkart.com/*'] });
+    if (!granted) {
+      s.textContent = 'Flipkart permission denied. Access is required to scan orders.';
+      return;
+    }
+  }
   s.textContent = 'Scanning… keep the Flipkart orders tab open.';
   const res = await chrome.runtime.sendMessage({ type: 'SCAN_START' });
   s.textContent = res.ok

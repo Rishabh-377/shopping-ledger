@@ -42,7 +42,7 @@ chrome.runtime.onMessage.addListener((msg, _s, sendResponse) => {
           if (!granted) {
             return sendResponse({
               ok: false,
-              error: 'Flipkart permission not granted. Toggle "Show badge on Flipkart" first.',
+              error: "Flipkart permission not granted. Click 'Scan my Flipkart orders' to grant it.",
             });
           }
           const session = await runFlipkartScan(tab.id);
