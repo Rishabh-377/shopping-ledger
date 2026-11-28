@@ -51,6 +51,7 @@ export function mergeOrder(existing, incoming, options = {}) {
     return {
       ...existing,
       ...incoming,
+      id: existing.id,
       grossAmountPaise,
       refundAmountPaise,
       netAmountPaise: grossAmountPaise - refundAmountPaise,

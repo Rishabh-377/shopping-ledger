@@ -42,9 +42,10 @@ test('refunds only increase on re-sync', () => {
 });
 
 test('re-sync is idempotent and does not sum gross spend', () => {
-  const existing = order({ grossAmountPaise: 52700, sellerSplitCount: 1 });
-  const incoming = order({ grossAmountPaise: 52700, sellerSplitCount: 1 });
+  const existing = order({ id: 'uuid-1', grossAmountPaise: 52700, sellerSplitCount: 1 });
+  const incoming = order({ id: 'uuid-2', grossAmountPaise: 52700, sellerSplitCount: 1 });
   const resynced = mergeOrder(existing, incoming, { isReSync: true });
+  assert.equal(resynced.id, 'uuid-1');
   assert.equal(resynced.grossAmountPaise, 52700);
   assert.equal(resynced.sellerSplitCount, 1);
 });
