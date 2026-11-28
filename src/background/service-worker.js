@@ -38,6 +38,18 @@ chrome.runtime.onMessage.addListener((msg, _s, sendResponse) => {
           const orders = await getAllOrders(msg.platform);
           return sendResponse({ ok: true, data: orders });
         }
+        case 'DOWNLOAD_CSV': {
+          if (typeof msg.csv !== 'string') {
+            return sendResponse({ ok: false, error: 'Missing CSV payload.' });
+          }
+          const dataUri = 'data:text/csv;charset=utf-8,' + encodeURIComponent(msg.csv);
+          const downloadId = await chrome.downloads.download({
+            url: dataUri,
+            filename: 'shopping-ledger-export.csv',
+            saveAs: true,
+          });
+          return sendResponse({ ok: true, data: { downloadId } });
+        }
         case 'SCAN_START': {
           const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
           if (!tab?.url?.startsWith('https://www.flipkart.com/')) {

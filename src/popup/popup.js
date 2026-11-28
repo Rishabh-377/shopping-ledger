@@ -56,22 +56,20 @@ document.getElementById('overlay-toggle').addEventListener('change', async (e) =
 
 document.getElementById('export').addEventListener('click', async () => {
   const s = document.getElementById('status');
+  s.textContent = 'Downloading…';
   const res = await chrome.runtime.sendMessage({ type: 'GET_ALL_ORDERS' });
   if (!res?.ok) {
     s.textContent = `Export failed: ${res?.error || 'unknown error'}`;
     return;
   }
-  const csv = ordersToCsv(res.data || []);
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'shopping-ledger-export.csv';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-  s.textContent = `Exported ${res.data?.length || 0} orders to CSV.`;
+  const orders = res.data || [];
+  const csvString = ordersToCsv(orders);
+  const dlRes = await chrome.runtime.sendMessage({ type: 'DOWNLOAD_CSV', csv: csvString });
+  if (!dlRes?.ok) {
+    s.textContent = `Export failed: ${dlRes?.error || 'download error'}`;
+    return;
+  }
+  s.textContent = `Exported ${orders.length} orders to CSV.`;
 });
 
 refresh();
