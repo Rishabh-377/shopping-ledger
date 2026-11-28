@@ -62,7 +62,12 @@ export function mergeOrder(existing, incoming, options = {}) {
     };
   }
 
-  const grossAmountPaise = (existing.grossAmountPaise || 0) + (incoming.grossAmountPaise || 0);
+  const isReplacementPair =
+    (existing.status === 'cancelled' && incoming.status === 'returned') ||
+    (existing.status === 'returned' && incoming.status === 'cancelled');
+  const grossAmountPaise = isReplacementPair
+    ? Math.max(existing.grossAmountPaise || 0, incoming.grossAmountPaise || 0)
+    : (existing.grossAmountPaise || 0) + (incoming.grossAmountPaise || 0);
   return {
     ...existing,
     grossAmountPaise,
@@ -70,7 +75,9 @@ export function mergeOrder(existing, incoming, options = {}) {
     netAmountPaise: grossAmountPaise - refundAmountPaise,
     status: keepIncoming ? incoming.status : existing.status,
     counted: !NON_COUNTED.has(keepIncoming ? incoming.status : existing.status),
-    sellerSplitCount: (existing.sellerSplitCount || 1) + 1,
+    sellerSplitCount: isReplacementPair
+      ? (existing.sellerSplitCount || 1)
+      : (existing.sellerSplitCount || 1) + 1,
     itemCount: (existing.itemCount || 0) + (incoming.itemCount || 0),
     superCoinsEarned: (existing.superCoinsEarned || 0) + (incoming.superCoinsEarned || 0) || undefined,
     lastStatusUpdate: Date.now(),

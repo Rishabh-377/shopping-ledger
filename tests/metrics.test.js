@@ -113,3 +113,10 @@ test('re-sync preserves status regression guard and refund monotonicity', () => 
   assert.equal(resynced.refundAmountPaise, 15000);
   assert.equal(resynced.id, 'e1');
 });
+
+test('replacement pair (cancelled + returned) sharing orderId does not double-count gross', () => {
+  const cancelledCard = order({ orderId: 'OD3844000000000001', status: 'cancelled', grossAmountPaise: 48500, netAmountPaise: 48500 });
+  const returnedCard = order({ orderId: 'OD3844000000000001', status: 'returned', grossAmountPaise: 48500, netAmountPaise: 48500 });
+  const merged = mergeOrder(cancelledCard, returnedCard);
+  assert.equal(merged.grossAmountPaise, 48500);
+});

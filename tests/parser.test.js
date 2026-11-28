@@ -84,9 +84,16 @@ function mergeSplits(rawCards) {
   for (const r of rawCards) {
     const prev = byId.get(r.orderId);
     if (!prev) { byId.set(r.orderId, { ...r }); continue; }
-    prev.gross += r.gross;
+    const isReplacementPair =
+      (prev.status === 'cancelled' && r.status === 'returned') ||
+      (prev.status === 'returned' && r.status === 'cancelled');
+    if (isReplacementPair) {
+      prev.gross = Math.max(prev.gross, r.gross);
+    } else {
+      prev.gross += r.gross;
+      prev.sellerSplitCount += 1;
+    }
     prev.refund = Math.max(prev.refund, r.refund);
-    prev.sellerSplitCount += 1;
   }
   return [...byId.values()];
 }
@@ -221,6 +228,22 @@ test('three distinct orders remain separate after merge', () => {
   assert.ok(c1 && c2 && c3);
   const merged = mergeSplits([c1, c2, c3]);
   assert.equal(merged.length, 3, 'Three distinct orders should stay separate');
+});
+
+test('replacement pair sharing orderId in DOM does not double-count gross', () => {
+  const cancelled = parseCard(
+    'Pigeon Kettle\n₹485\nCancelled on Aug 24',
+    '/order_details?order_id=OD3844000000000001'
+  );
+  const replacement = parseCard(
+    'Pigeon Kettle\n₹485\nReplacement Completed',
+    '/order_details?order_id=OD3844000000000001'
+  );
+  assert.ok(cancelled && replacement);
+  const merged = mergeSplits([cancelled, replacement]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].gross, 48500);
+  assert.equal(merged[0].sellerSplitCount, 1);
 });
 
 // ——— Refund extraction ———

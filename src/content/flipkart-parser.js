@@ -144,9 +144,16 @@
   for (const r of raw) {
     const prev = byId.get(r.orderId);
     if (!prev) { byId.set(r.orderId, { ...r, sellerSplitCount: 1 }); continue; }
-    prev.gross += r.gross;
+    const isReplacementPair =
+      (prev.status === 'cancelled' && r.status === 'returned') ||
+      (prev.status === 'returned' && r.status === 'cancelled');
+    if (isReplacementPair) {
+      prev.gross = Math.max(prev.gross, r.gross);
+    } else {
+      prev.gross += r.gross;
+      prev.sellerSplitCount += 1;
+    }
     prev.refund = Math.max(prev.refund, r.refund);
-    prev.sellerSplitCount += 1;
   }
 
   const orders = [];
