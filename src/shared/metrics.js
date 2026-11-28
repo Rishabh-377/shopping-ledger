@@ -41,11 +41,27 @@ export function computeAggregates(orders, now = Date.now()) {
   };
 }
 
-export function mergeOrder(existing, incoming) {
+export function mergeOrder(existing, incoming, options = {}) {
   if (!existing) return incoming;
   const keepIncoming = (STATUS_RANK[incoming.status] ?? 0) >= (STATUS_RANK[existing.status] ?? 0);
-  const grossAmountPaise = existing.grossAmountPaise + incoming.grossAmountPaise;
-  const refundAmountPaise = Math.max(existing.refundAmountPaise, incoming.refundAmountPaise);
+  const refundAmountPaise = Math.max(existing.refundAmountPaise || 0, incoming.refundAmountPaise || 0);
+
+  if (options.isReSync) {
+    const grossAmountPaise = incoming.grossAmountPaise ?? existing.grossAmountPaise;
+    return {
+      ...existing,
+      ...incoming,
+      grossAmountPaise,
+      refundAmountPaise,
+      netAmountPaise: grossAmountPaise - refundAmountPaise,
+      status: keepIncoming ? incoming.status : existing.status,
+      counted: !NON_COUNTED.has(keepIncoming ? incoming.status : existing.status),
+      sellerSplitCount: incoming.sellerSplitCount || existing.sellerSplitCount || 1,
+      lastStatusUpdate: Date.now(),
+    };
+  }
+
+  const grossAmountPaise = (existing.grossAmountPaise || 0) + (incoming.grossAmountPaise || 0);
   return {
     ...existing,
     grossAmountPaise,

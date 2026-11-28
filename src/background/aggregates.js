@@ -19,7 +19,7 @@ export async function rebuildAggregates(platform) {
 
 export async function upsertOrder(incoming) {
   const existing = await getByDedupeKey(incoming.dedupeKey);
-  const merged = mergeOrder(existing, incoming);
+  const merged = mergeOrder(existing, incoming, { isReSync: true });
   await putOrder(merged);
   return existing ? 'updated' : 'new';
 }
