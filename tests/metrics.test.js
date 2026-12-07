@@ -2,121 +2,83 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeAggregates, mergeOrder } from '../src/shared/metrics.js';
 
-const order = (over = {}) => ({
-  id: crypto.randomUUID(), orderId: 'X1', platform: 'flipkart.com',
-  placedAt: Date.UTC(2024, 0, 15), grossAmountPaise: 100000, refundAmountPaise: 0,
-  netAmountPaise: 100000, status: 'delivered', counted: true, sellerSplitCount: 1, ...over,
+const line = (key, fields = {}) => ({
+  key, gross: 10000, refund: 0, status: 'delivered', ...fields,
+});
+const batch = (lines, fields = {}) => ({
+  id: 'new', orderId: 'OD00123456', platform: 'flipkart.com', dedupeKey: 'dedupe',
+  placedAt: Date.UTC(2024, 11, 31), lines, ...fields,
 });
 
-test('cancelled orders excluded from net spend', () => {
-  const agg = computeAggregates([order(), order({ status: 'cancelled', grossAmountPaise: 50000 })]);
-  assert.equal(agg.lifetime.netSpendPaise, 100000);
-  assert.equal(agg.lifetime.ordersPlaced, 2);
-  assert.equal(agg.lifetime.ordersFulfilled, 1);
+test('two seller lines sum independent refunds and a cancelled seller does not suppress the order', () => {
+  const order = mergeOrder(null, batch([
+    line('item:A', { refund: 2500 }),
+    line('item:B', { refund: 3000 }),
+    line('item:C', { status: 'cancelled', gross: 0 }),
+    line('item:D', { status: 'replacement', gross: 0 }),
+  ]));
+  const aggregate = computeAggregates([order]);
+  assert.equal(aggregate.lifetime.ordersPlaced, 1);
+  assert.equal(aggregate.lifetime.ordersFulfilled, 1);
+  assert.equal(aggregate.lifetime.grossSpendPaise, 20000);
+  assert.equal(aggregate.lifetime.refundPaise, 5500);
+  assert.equal(aggregate.lifetime.netSpendPaise, 14500);
+  assert.equal(aggregate.byMonth['2024-12'].netSpendPaise, 14500);
 });
 
-test('refunds reduce net spend', () => {
-  const agg = computeAggregates([order({ refundAmountPaise: 30000, netAmountPaise: 70000 })]);
-  assert.equal(agg.lifetime.netSpendPaise, 70000);
-  assert.equal(agg.lifetime.refundPaise, 30000);
+test('idempotent re-scan preserves unseen splits, terminal status and known refund', () => {
+  const first = mergeOrder(null, batch([line('item:A', { status: 'refunded', refund: 1000 }), line('item:B')]));
+  const second = mergeOrder(first, batch([line('item:A', { status: 'shipped' })], { id: 'another', placedAt: null }));
+  assert.equal(second.id, first.id);
+  assert.equal(second.lines[0].status, 'refunded');
+  assert.equal(second.netAmountPaise, 19000);
+  assert.equal(second.placedAt, first.placedAt);
 });
 
-test('seller-split cards merge and sum gross', () => {
-  const a = order({ grossAmountPaise: 40000, netAmountPaise: 40000 });
-  const b = order({ grossAmountPaise: 60000, netAmountPaise: 60000 });
-  const m = mergeOrder(a, b);
-  assert.equal(m.grossAmountPaise, 100000);
-  assert.equal(m.sellerSplitCount, 2);
+test('a verified cancellation updates one line and stays excluded when a stale observation reappears', () => {
+  const first = mergeOrder(null, batch([line('item:A'), line('item:B')]));
+  const cancelled = mergeOrder(first, batch([line('item:A', { gross: 0, status: 'cancelled' })]));
+  const stale = mergeOrder(cancelled, batch([line('item:A')]));
+  assert.equal(stale.netAmountPaise, 10000);
+  assert.equal(stale.lines[0].status, 'cancelled');
 });
 
-test('status regression forbidden', () => {
-  const delivered = order({ status: 'delivered' });
-  const regressed = order({ status: 'shipped' });
-  assert.equal(mergeOrder(delivered, regressed).status, 'delivered');
+test('verified legacy repair preserves original values, including suspect dates and refunds', () => {
+  const legacy = { id: 'old', grossAmountPaise: 999999, refundAmountPaise: 80000, placedAt: 5 };
+  const partial = mergeOrder(legacy, batch([line('item:A')]), { completeHistory: false });
+  assert.equal(computeAggregates([legacy, partial]).unverifiedOrders, 2);
+  const repaired = mergeOrder(partial, batch([line('item:A')], { placedAt: null }), { completeHistory: true });
+  assert.equal(repaired.id, legacy.id);
+  assert.deepEqual(repaired.legacyRecord, legacy);
+  assert.equal(repaired.netAmountPaise, 10000);
+  assert.equal(repaired.placedAt, null);
+  const aggregate = computeAggregates([repaired]);
+  assert.equal(aggregate.undatedOrders, 1);
+  assert.deepEqual(aggregate.byMonth, {});
 });
 
-test('refunds only increase on re-sync', () => {
-  const a = order({ refundAmountPaise: 20000 });
-  const b = order({ refundAmountPaise: 5000 });
-  assert.equal(mergeOrder(a, b).refundAmountPaise, 20000);
+test('an incomplete new observation never becomes the basis for verified merge data', () => {
+  const unresolved = mergeOrder(null, batch([line('item:B', { gross: null })], { incomplete: true }));
+  const partial = mergeOrder(unresolved, batch([line('item:A')]));
+  assert.equal(partial.needsReview, true);
+  const verified = mergeOrder(partial, batch([line('item:A'), line('item:B', { gross: 5000 })]));
+  assert.equal(verified.lines.length, 2);
+  assert.equal(verified.netAmountPaise, 15000);
 });
 
-test('re-sync is idempotent and does not sum gross spend', () => {
-  const existing = order({ id: 'uuid-1', grossAmountPaise: 52700, sellerSplitCount: 1 });
-  const incoming = order({ id: 'uuid-2', grossAmountPaise: 52700, sellerSplitCount: 1 });
-  const resynced = mergeOrder(existing, incoming, { isReSync: true });
-  assert.equal(resynced.id, 'uuid-1');
-  assert.equal(resynced.grossAmountPaise, 52700);
-  assert.equal(resynced.sellerSplitCount, 1);
+test('conflicting price and refund regressions are flagged and preserve committed evidence', () => {
+  const first = mergeOrder(null, batch([line('item:A', { refund: 400 })]));
+  for (const conflicting of [line('item:A', { gross: 20000 }), line('item:A', { refund: 300 })]) {
+    const next = mergeOrder(first, batch([conflicting]));
+    assert.equal(next.needsReview, true);
+    assert.equal(next.refundAmountPaise, 400);
+    assert.equal(computeAggregates([next]).lifetime.netSpendPaise, 0);
+  }
 });
 
-// --- Task 1: Expanded metrics tests ---
-
-test('empty state returns zero for all metrics', () => {
-  const agg = computeAggregates([]);
-  assert.equal(agg.lifetime.ordersPlaced, 0);
-  assert.equal(agg.lifetime.ordersFulfilled, 0);
-  assert.equal(agg.lifetime.netSpendPaise, 0);
-  assert.equal(agg.lifetime.grossSpendPaise, 0);
-  assert.equal(agg.lifetime.refundPaise, 0);
-  assert.equal(agg.lifetime.avgOrderValuePaise, 0);
-  assert.deepEqual(agg.byMonth, {});
-  assert.deepEqual(agg.byYear, {});
-});
-
-test('all cancelled orders: ordersPlaced counted, ordersFulfilled 0, netSpend 0', () => {
-  const c1 = order({ status: 'cancelled', grossAmountPaise: 50000, netAmountPaise: 50000 });
-  const c2 = order({ status: 'cancelled', grossAmountPaise: 30000, netAmountPaise: 30000 });
-  const agg = computeAggregates([c1, c2]);
-  assert.equal(agg.lifetime.ordersPlaced, 2);
-  assert.equal(agg.lifetime.ordersFulfilled, 0);
-  assert.equal(agg.lifetime.netSpendPaise, 0);
-  assert.equal(agg.lifetime.grossSpendPaise, 0);
-  assert.deepEqual(agg.byMonth, {});
-  assert.deepEqual(agg.byYear, {});
-});
-
-test('month/year bucketing uses local timezone, not UTC', () => {
-  // Jan 31 at 23:30 IST = Feb 1 at 18:00 UTC.
-  // The order should land in Jan, not Feb, because we use local time.
-  // We construct a Date at 23:30 local on Jan 31 2024.
-  const jan31Late = new Date(2024, 0, 31, 23, 30, 0).getTime(); // local
-  const o = order({
-    placedAt: jan31Late,
-    status: 'delivered',
-    grossAmountPaise: 200000,
-    refundAmountPaise: 0,
-    netAmountPaise: 200000,
-  });
-  const agg = computeAggregates([o]);
-  // Must be in Jan bucket
-  assert.ok(agg.byMonth['2024-01'], 'Should have a 2024-01 bucket');
-  assert.equal(agg.byMonth['2024-01'].netSpendPaise, 200000);
-  // Must NOT be in Feb bucket
-  assert.equal(agg.byMonth['2024-02'], undefined, 'Should NOT have a 2024-02 bucket');
-  // Year bucket
-  assert.ok(agg.byYear['2024'], 'Should have a 2024 bucket');
-  assert.equal(agg.byYear['2024'].netSpendPaise, 200000);
-});
-
-test('mergeOrder with null existing returns incoming as-is', () => {
-  const incoming = order({ id: 'new-id', grossAmountPaise: 10000 });
-  const result = mergeOrder(null, incoming);
-  assert.deepEqual(result, incoming);
-});
-
-test('re-sync preserves status regression guard and refund monotonicity', () => {
-  const existing = order({ id: 'e1', status: 'delivered', refundAmountPaise: 15000 });
-  const incoming = order({ id: 'e2', status: 'shipped', refundAmountPaise: 5000 });
-  const resynced = mergeOrder(existing, incoming, { isReSync: true });
-  assert.equal(resynced.status, 'delivered');
-  assert.equal(resynced.refundAmountPaise, 15000);
-  assert.equal(resynced.id, 'e1');
-});
-
-test('replacement pair (cancelled + returned) sharing orderId does not double-count gross', () => {
-  const cancelledCard = order({ orderId: 'OD3844000000000001', status: 'cancelled', grossAmountPaise: 48500, netAmountPaise: 48500 });
-  const returnedCard = order({ orderId: 'OD3844000000000001', status: 'returned', grossAmountPaise: 48500, netAmountPaise: 48500 });
-  const merged = mergeOrder(cancelledCard, returnedCard);
-  assert.equal(merged.grossAmountPaise, 48500);
+test('conflicting purchase dates are omitted from buckets and do not discard verified spend', () => {
+  const first = mergeOrder(null, batch([line('item:A')]));
+  const next = mergeOrder(first, batch([line('item:A')], { placedAt: Date.UTC(2025, 0, 1) }));
+  assert.equal(computeAggregates([next]).lifetime.netSpendPaise, 10000);
+  assert.deepEqual(computeAggregates([next]).byYear, {});
 });

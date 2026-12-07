@@ -1,134 +1,102 @@
 import { SCHEMA_VERSION } from '../shared/constants.js';
+import { mergeOrder } from '../shared/metrics.js';
 
-const DB_NAME = 'shopping-ledger';
-const DB_VERSION = 1;
-let dbPromise = null;
-let migrationPromise = null;
+let dbPromise;
+let migrationPromise;
 
 export function openDb() {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains('orders')) {
-        const s = db.createObjectStore('orders', { keyPath: 'id' });
-        s.createIndex('byDedupeKey', 'dedupeKey', { unique: true });
-        s.createIndex('byPlatform', 'platform');
-        s.createIndex('byPlacedAt', 'placedAt');
-        s.createIndex('byPlatformPlacedAt', ['platform', 'placedAt']);
-        s.createIndex('byStatus', 'status');
-      }
-      if (!db.objectStoreNames.contains('sessions')) {
-        db.createObjectStore('sessions', { keyPath: 'id' });
-      }
+    const request = indexedDB.open('shopping-ledger', 1);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      const orders = db.createObjectStore('orders', { keyPath: 'id' });
+      orders.createIndex('byDedupeKey', 'dedupeKey', { unique: true });
+      orders.createIndex('byPlatform', 'platform');
+      orders.createIndex('byPlacedAt', 'placedAt');
+      orders.createIndex('byPlatformPlacedAt', ['platform', 'placedAt']);
+      orders.createIndex('byStatus', 'status');
+      db.createObjectStore('sessions', { keyPath: 'id' });
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => { db.close(); dbPromise = null; };
+      db.onclose = () => { dbPromise = null; };
+      resolve(db);
+    };
+    request.onerror = () => reject(request.error);
+  }).catch(error => { dbPromise = null; throw error; });
   return dbPromise;
 }
-const tx = (db, s, m) => db.transaction(s, m).objectStore(s);
 
-export async function getByDedupeKey(k) {
+async function transact(stores, mode, operation) {
   const db = await openDb();
-  return new Promise((res, rej) => {
-    const r = tx(db, 'orders', 'readonly').index('byDedupeKey').get(k);
-    r.onsuccess = () => res(r.result || null);
-    r.onerror = () => rej(r.error);
-  });
-}
-export async function putOrder(o) {
-  const db = await openDb();
-  return new Promise((res, rej) => {
-    const r = tx(db, 'orders', 'readwrite').put(o);
-    r.onsuccess = () => res(o);
-    r.onerror = () => rej(r.error);
-  });
-}
-export async function getAllOrders(platform) {
-  const db = await openDb();
-  return new Promise((res, rej) => {
-    const s = tx(db, 'orders', 'readonly');
-    const src = platform ? s.index('byPlatform') : s;
-    const r = platform ? src.getAll(platform) : src.getAll();
-    r.onsuccess = () => res(r.result || []);
-    r.onerror = () => rej(r.error);
-  });
-}
-export async function putSession(s) {
-  const db = await openDb();
-  return new Promise((res, rej) => {
-    const r = tx(db, 'sessions', 'readwrite').put(s);
-    r.onsuccess = () => res(s);
-    r.onerror = () => rej(r.error);
-  });
-}
-export async function clearAll() {
-  const db = await openDb();
-  return new Promise((res, rej) => {
-    const t = db.transaction(['orders', 'sessions'], 'readwrite');
-    t.objectStore('orders').clear();
-    t.objectStore('sessions').clear();
-    t.oncomplete = () => res();
-    t.onerror = () => rej(t.error);
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, mode);
+    let result;
+    let failure;
+    tx.oncomplete = () => resolve(result);
+    tx.onabort = () => reject(failure ?? tx.error ?? new Error('Ledger transaction aborted.'));
+    const run = work => {
+      try { work(); } catch (error) { failure = error; tx.abort(); }
+    };
+    run(() => operation(tx, value => { result = value; }, run));
   });
 }
 
-const MIGRATIONS = [
-  {
-    version: 1,
-    up: async ({ ensureDb }) => {
-      // v1 baseline: ensures IndexedDB object stores & indexes exist without altering existing orders.
-      await ensureDb();
-    },
-  },
-];
+export function getAllOrders(platform) {
+  return transact('orders', 'readonly', (tx, done) => {
+    const store = tx.objectStore('orders');
+    const request = platform ? store.index('byPlatform').getAll(platform) : store.getAll();
+    request.onsuccess = () => done(request.result);
+  });
+}
 
-/**
- * Checks stored settings.schemaVersion against SCHEMA_VERSION and runs any pending
- * migrations sequentially while preserving existing orders.
- */
-export async function runMigrations({
-  storage = globalThis.chrome?.storage?.local,
-  ensureDb = openDb,
-  targetVersion = SCHEMA_VERSION,
-} = {}) {
-  const defaultStorage = globalThis.chrome?.storage?.local;
-  const isDefaultCall = storage === defaultStorage && targetVersion === SCHEMA_VERSION;
+export function putSession(session) {
+  return transact('sessions', 'readwrite', tx => tx.objectStore('sessions').put(session));
+}
 
-  if (migrationPromise && isDefaultCall) {
-    return migrationPromise;
-  }
-
-  const exec = async () => {
-    const { settings = {} } = await storage.get('settings');
-    const storedVersion = settings.schemaVersion ?? 0;
-
-    if (storedVersion >= targetVersion) {
-      return { migrated: false, from: storedVersion, to: storedVersion };
-    }
-
-    for (const step of MIGRATIONS) {
-      if (step.version > storedVersion && step.version <= targetVersion) {
-        await step.up({ ensureDb, storage });
+export function commitScan(orders, session, options) {
+  return transact(['orders', 'sessions'], 'readwrite', (tx, done, run) => {
+    const store = tx.objectStore('orders');
+    const result = { ...session, errors: [...(session.errors ?? [])] };
+    let index = 0;
+    function next() {
+      if (index === orders.length) {
+        tx.objectStore('sessions').put(result);
+        done(result);
+        return;
       }
+      const incoming = orders[index++];
+      const request = store.index('byDedupeKey').get(incoming.dedupeKey);
+      request.onsuccess = () => run(() => {
+        const existing = request.result;
+        const merged = mergeOrder(existing, incoming, options);
+        const write = store.put(merged);
+        if (merged.needsReview) {
+          result.status = 'partial';
+          if (!result.errors.includes('UNRESOLVED_LEDGER_ORDER')) result.errors.push('UNRESOLVED_LEDGER_ORDER');
+        }
+        if (existing) result.ordersUpdated++; else result.ordersNew++;
+        write.onsuccess = () => run(next);
+      });
     }
+    next();
+  });
+}
 
-    await storage.set({
-      settings: { ...settings, schemaVersion: targetVersion },
-    });
-
-    return { migrated: true, from: storedVersion, to: targetVersion };
+export async function runMigrations({
+  storage = globalThis.chrome?.storage?.local, ensureDb = openDb,
+} = {}) {
+  const execute = async () => {
+    const { settings = {} } = await storage.get('settings');
+    const from = settings.schemaVersion ?? 0;
+    if (from >= SCHEMA_VERSION) return { migrated: false, from, to: from };
+    await ensureDb();
+    await storage.set({ settings: { ...settings, schemaVersion: SCHEMA_VERSION } });
+    return { migrated: true, from, to: SCHEMA_VERSION };
   };
-
-  if (isDefaultCall) {
-    migrationPromise = exec().catch(err => {
-      migrationPromise = null;
-      throw err;
-    });
-    return migrationPromise;
-  }
-
-  return exec();
+  if (storage !== globalThis.chrome?.storage?.local || ensureDb !== openDb) return execute();
+  migrationPromise ??= execute().catch(error => { migrationPromise = null; throw error; });
+  return migrationPromise;
 }

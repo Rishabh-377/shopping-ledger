@@ -1,75 +1,105 @@
-import { ordersToCsv } from '../shared/csv.js';
+import { SCHEMA_VERSION } from '../shared/constants.js';
+import { FLIPKART } from '../shared/platformConfigs.js';
 
-const P = 'flipkart.com';
-const rupees = p => '₹' + ((p || 0) / 100).toLocaleString('en-IN', { maximumFractionDigits: 0 });
+const platform = FLIPKART.id;
+const key = `aggregates:${platform}`;
+const origins = [FLIPKART.origin + '/*'];
+const byId = id => document.getElementById(id);
+const status = byId('status');
+const scan = byId('scan');
+const toggle = byId('overlay-toggle');
+const download = byId('export');
+const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
+let scanning = false;
 
-async function refresh() {
-  const { [`aggregates:${P}`]: agg } = await chrome.storage.local.get(`aggregates:${P}`);
-  const { overlayEnabled = {} } = await chrome.storage.local.get('overlayEnabled');
-  document.getElementById('overlay-toggle').checked = !!overlayEnabled[P];
-  const exportBtn = document.getElementById('export');
-  const el = document.getElementById('summary');
-  if (!agg) {
-    exportBtn.classList.add('hidden');
-    el.textContent = 'No data yet. Run a scan on your Flipkart orders page.';
+function render(agg) {
+  const summary = byId('summary');
+  summary.replaceChildren();
+  const add = (value, className = '') => {
+    const el = document.createElement('div');
+    el.className = className;
+    el.textContent = value;
+    summary.append(el);
+  };
+  if (agg?.schemaVersion !== SCHEMA_VERSION) {
+    add('No verified ledger yet. Open your Flipkart orders page and run a scan.');
     return;
   }
-  exportBtn.classList.toggle('hidden', !(agg.lifetime?.ordersPlaced > 0));
-  const net = agg.lifetime.netSpendPaise || 0;
-  const gross = agg.lifetime.grossSpendPaise || 0;
-  const ref = agg.lifetime.refundPaise || 0;
-  el.innerHTML = `
-    <div class="big">${rupees(net)}</div>
-    <div>lifetime spend · ${agg.lifetime.ordersFulfilled} fulfilled / ${agg.lifetime.ordersPlaced} placed</div>
-    ${ref ? `<div class="muted">gross ${rupees(gross)} − refunds ${rupees(ref)}</div>` : ''}
-    <div class="muted tiny">Desktop web purchases only. App purchases not counted.</div>
-    ${agg.lastSyncStatus !== 'ok' ? `<div class="warn">⚠ last scan was ${agg.lastSyncStatus}</div>` : ''}`;
+  const { lifetime, unverifiedOrders, undatedOrders, lastSyncStatus } = agg;
+  download.classList.toggle('hidden', lifetime.ordersPlaced === 0);
+  scan.disabled = scanning || lastSyncStatus === 'running';
+  add(money.format(lifetime.netSpendPaise / 100), 'big');
+  add(`Verified spend · ${lifetime.ordersFulfilled} fulfilled / ${lifetime.ordersPlaced} observed`);
+  if (lifetime.refundPaise) add(`Gross ${money.format(lifetime.grossSpendPaise / 100)} − refunds ${money.format(lifetime.refundPaise / 100)}`, 'muted');
+  if (unverifiedOrders) add(`${unverifiedOrders} orders need review and are excluded from spending.`, 'warn');
+  if (undatedOrders) add(`${undatedOrders} orders have no verified purchase date.`, 'warn');
+  if (lastSyncStatus !== 'ok') add(`Scan status · ${lastSyncStatus}`, 'warn');
 }
 
-document.getElementById('scan').addEventListener('click', async () => {
-  const s = document.getElementById('status');
-  const hasPermission = await chrome.permissions.contains({ origins: ['https://www.flipkart.com/*'] });
-  if (!hasPermission) {
-    const granted = await chrome.permissions.request({ origins: ['https://www.flipkart.com/*'] });
-    if (!granted) {
-      s.textContent = 'Flipkart permission denied. Access is required to scan orders.';
-      return;
-    }
+async function request(type) {
+  const response = await chrome.runtime.sendMessage({ type });
+  if (!response?.ok) throw new Error(response?.error ?? 'Ledger service unavailable.');
+  return response.data;
+}
+
+async function refresh() {
+  const values = await chrome.storage.local.get([key, 'overlayEnabled']);
+  toggle.checked = !!values.overlayEnabled?.[platform];
+  render(values[key]);
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && (changes[key] || changes.overlayEnabled)) {
+    refresh().catch(error => { status.textContent = error.message; });
   }
-  s.textContent = 'Scanning… keep the Flipkart orders tab open.';
-  const res = await chrome.runtime.sendMessage({ type: 'SCAN_START' });
-  s.textContent = res.ok
-    ? `Done: ${res.data.ordersNew} new, ${res.data.ordersUpdated} updated.`
-    : `Scan failed: ${res.error}`;
-  refresh();
 });
 
-document.getElementById('overlay-toggle').addEventListener('change', async (e) => {
-  if (e.target.checked) {
-    const granted = await chrome.permissions.request({ origins: ['https://www.flipkart.com/*'] });
-    if (!granted) { e.target.checked = false; return; }
+scan.addEventListener('click', async () => {
+  scanning = true;
+  scan.disabled = true;
+  try {
+    if (!await chrome.permissions.request({ origins })) throw new Error('Flipkart access was declined.');
+    status.textContent = 'Scanning… keep the Flipkart orders tab open.';
+    const result = await request('SCAN_START');
+    const counts = `${result.ordersNew} new, ${result.ordersUpdated} updated.`;
+    status.textContent = result.status === 'partial'
+      ? `Partial scan · ${counts} ${result.errors.map(code => code.toLowerCase().replaceAll('_', ' ')).join(', ')}.`
+      : `Scan complete · ${counts}`;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    scanning = false;
+    scan.disabled = false;
+    await refresh().catch(error => { status.textContent = error.message; });
   }
-  const { overlayEnabled = {} } = await chrome.storage.local.get('overlayEnabled');
-  overlayEnabled[P] = e.target.checked;
-  await chrome.storage.local.set({ overlayEnabled });
 });
 
-document.getElementById('export').addEventListener('click', async () => {
-  const s = document.getElementById('status');
-  s.textContent = 'Downloading…';
-  const res = await chrome.runtime.sendMessage({ type: 'GET_ALL_ORDERS' });
-  if (!res?.ok) {
-    s.textContent = `Export failed: ${res?.error || 'unknown error'}`;
-    return;
+toggle.addEventListener('change', async () => {
+  const enabled = toggle.checked;
+  toggle.disabled = true;
+  try {
+    if (enabled && !await chrome.permissions.request({ origins })) throw new Error('Flipkart access was declined.');
+    const { overlayEnabled = {}, overlayDismissedUntil = {} } =
+      await chrome.storage.local.get(['overlayEnabled', 'overlayDismissedUntil']);
+    await chrome.storage.local.set({
+      overlayEnabled: { ...overlayEnabled, [platform]: enabled },
+      ...(enabled ? { overlayDismissedUntil: { ...overlayDismissedUntil, [platform]: 0 } } : {}),
+    });
+  } catch (error) {
+    toggle.checked = !enabled;
+    status.textContent = error.message;
+  } finally {
+    toggle.disabled = false;
   }
-  const orders = res.data || [];
-  const csvString = ordersToCsv(orders);
-  const dlRes = await chrome.runtime.sendMessage({ type: 'DOWNLOAD_CSV', csv: csvString });
-  if (!dlRes?.ok) {
-    s.textContent = `Export failed: ${dlRes?.error || 'download error'}`;
-    return;
-  }
-  s.textContent = `Exported ${orders.length} orders to CSV.`;
 });
 
-refresh();
+download.addEventListener('click', async () => {
+  try {
+    await request('DOWNLOAD_CSV');
+    status.textContent = 'CSV export started.';
+  } catch (error) {
+    status.textContent = error.message;
+  }
+});
+
+request('GET_AGGREGATES').then(refresh).catch(error => { status.textContent = error.message; });

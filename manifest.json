@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "Local-only lifetime spend and order count per shopping platform. No data leaves your device.",
   "minimum_chrome_version": "114",
-  "permissions": ["storage", "scripting", "tabs", "downloads"],
+  "permissions": ["storage", "scripting", "downloads"],
   "optional_host_permissions": ["https://www.flipkart.com/*"],
   "background": { "service_worker": "src/background/service-worker.js", "type": "module" },
   "action": { "default_popup": "src/popup/popup.html", "default_title": "Shopping Ledger" },

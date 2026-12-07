@@ -1,48 +1,36 @@
 const HEADERS = [
-  'platform',
-  'orderId',
-  'placedAt',
-  'status',
-  'grossPaise',
-  'refundPaise',
-  'netPaise',
-  'itemCount',
+  'platform', 'orderId', 'placedAt', 'status', 'grossPaise', 'refundPaise', 'netPaise', 'itemCount',
+  'verification', 'legacyPlacedAt', 'legacyGrossPaise', 'legacyRefundPaise',
 ];
 
 function escapeCsvCell(value) {
-  if (value === null || value === undefined) return '';
-  const str = String(value);
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
+  const str = String(value ?? '');
+  return /[",\r\n]/.test(str) ? `"${str.replaceAll('"', '""')}"` : str;
 }
 
-function formatPlacedAt(placedAt) {
-  if (typeof placedAt === 'number' && Number.isFinite(placedAt)) {
-    return new Date(placedAt).toISOString();
-  }
-  return placedAt ?? '';
+function formatPlacedAt(value) {
+  if (typeof value !== 'number') return '';
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : '';
 }
 
-/**
- * Converts an array of order records into an RFC 4180 CSV string.
- * Columns: platform, orderId, placedAt, status, grossPaise, refundPaise, netPaise, itemCount
- */
 export function ordersToCsv(orders = []) {
   const lines = [HEADERS.join(',')];
-  for (const o of orders) {
+  for (const order of orders) {
+    const verified = order.verified && !order.needsReview;
+    const legacy = order.legacyRecord ?? (order.verified ? null : order);
     const row = [
-      o.platform ?? '',
-      o.orderId ?? '',
-      formatPlacedAt(o.placedAt),
-      o.status ?? '',
-      o.grossAmountPaise ?? o.grossPaise ?? 0,
-      o.refundAmountPaise ?? o.refundPaise ?? 0,
-      o.netAmountPaise ?? o.netPaise ?? 0,
-      o.itemCount ?? o.sellerSplitCount ?? 1,
+      order.platform, order.orderId,
+      order.verified ? formatPlacedAt(order.placedAt) : '',
+      order.status,
+      verified ? order.grossAmountPaise : '',
+      verified ? order.refundAmountPaise : '',
+      verified ? order.netAmountPaise : '',
+      verified ? order.itemCount : '',
+      verified ? 'verified' : 'needs review',
+      formatPlacedAt(legacy?.placedAt), legacy?.grossAmountPaise, legacy?.refundAmountPaise,
     ];
     lines.push(row.map(escapeCsvCell).join(','));
   }
-  return lines.join('\n');
+  return lines.join('\r\n');
 }

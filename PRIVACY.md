@@ -1,6 +1,6 @@
 # Privacy Policy — Shopping Ledger
 
-**Last updated:** November 28, 2026
+**Last updated:** December 8, 2026
 
 Shopping Ledger is a local-only Chrome extension designed to help you track your lifetime spend and order counts on Flipkart without compromising your privacy.
 
@@ -17,7 +17,7 @@ All parsed order records, scan session logs, and preferences are stored **exclus
 ## 3. Permissions Used & Why
 Shopping Ledger requests only the minimum permissions required to function:
 - **`storage`:** Persist your computed spend totals and settings locally.
-- **`tabs` & `scripting`:** Inject the order parser into your active Flipkart orders tab *only when you click Scan*, and inject the optional badge when enabled.
+- **`scripting`:** Inject the order parser into your active Flipkart orders tab *only when you click Scan*, and inject the optional badge when enabled.
 - **`downloads`:** Save your locally generated `shopping-ledger-export.csv` file to your computer when you click **Export to CSV**.
 - **Optional Host Permission (`https://www.flipkart.com/*`):** Requested on-demand only when you initiate a scan or enable the on-page badge.
 

@@ -1,195 +1,207 @@
-(async () => {
-  const CFG = { maxPages: 40, settleMs: 1200 };   // hardcoded; see PROJECT_CONTEXT.md
-  const STATUS_MAP = [
-    [/order\s*confirmed/i, 'placed'],
-    [/packed|packing/i, 'processing'],
-    [/ready to (ship|dispatch)|out for pickup/i, 'ready_to_dispatch'],
-    [/shipped|out for delivery|arriving|on the way/i, 'shipped'],
-    [/delivered/i, 'delivered'],
-    [/return requested/i, 'return_requested'],
-    [/replacement completed|return(ed)? completed|returned/i, 'returned'],
-    [/refund completed|refunded/i, 'refunded'],
-    [/cancelled/i, 'cancelled'],
+// Chrome serializes this function for execution in the tab's isolated world.
+export async function scanOrderPage({ maxPages, pageSettleMs, pageTimeoutMs }) {
+  const links = 'a[href*="order_details"], a[href*="view-order"], a[href*="order_id="]';
+  const errors = new Set();
+  const orders = new Map();
+  const statuses = [
+    [/^(?:order confirmed|order placed)\b/i, 'placed'],
+    [/^(?:packed|packing)\b/i, 'processing'],
+    [/^(?:ready to (?:ship|dispatch)|out for pickup)\b/i, 'ready_to_dispatch'],
+    [/^(?:shipped|out for delivery|arriving|on the way)\b/i, 'shipped'],
+    [/^(?:order )?delivered\b/i, 'delivered'],
+    [/^return requested\b/i, 'return_requested'],
+    [/^(?:returned|return completed)\b/i, 'returned'],
+    [/^(?:refunded|refund completed)\b/i, 'refunded'],
+    [/^(?:cancelled|order cancelled)\b/i, 'cancelled'],
   ];
-  const errors = [];
-  const statusOf = t => { for (const [re, s] of STATUS_MAP) if (re.test(t)) return s; return 'placed'; };
-  const paise = t => {
-    if (!t) return null;
-    const m = String(t).replace(/[₹,\s]/g, '').match(/\d+(\.\d{1,2})?/);
-    return m ? Math.round(Number(m[0]) * 100) : null;
-  };
-  const sha256Hex = async s => {
-    const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-    return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
-  };
 
-  const MAX_ORDER_PAISE = 1000000 * 100; // ₹10,00,000 INR sanity cap per single order
-
-  function parseDate(text) {
-    const m = text.match(
-      /(?:(?:placed|ordered|delivered|arrived|returned|cancelled|refunded|shipped|packed)\s*(?:on)?|by)[:\s]*(?:(?:mon|tue|wed|thu|fri|sat|sun),?\s*)?([0-9]{1,2}\s+[a-z]{3,9}(?:,?\s+[0-9]{4})?|[a-z]{3,9}\s+[0-9]{1,2}(?:,?\s+[0-9]{4})?)/i
-    );
-    if (m) {
-      const raw = m[1].replace(',', '').trim();
-      const hasYear = /\b\d{4}\b/.test(raw);
-      const dateStr = hasYear ? raw : `${raw} ${new Date().getFullYear()}`;
-      const ts = Date.parse(dateStr);
-      if (Number.isFinite(ts)) return { placedAt: ts, confidence: 'high' };
-    }
-    return { placedAt: Date.now(), confidence: 'low' };
+  function identity(anchor) {
+    const url = new URL(anchor.href, location.href);
+    if (url.origin !== location.origin) return null;
+    const orderId = (url.searchParams.get('order_id') ??
+      url.pathname.match(/\/(?:view-order|order_details)\/(OD[A-Z0-9]+)(?:\/|$)/i)?.[1])?.toUpperCase();
+    const itemId = url.searchParams.get('item_id') ?? url.searchParams.get('order_item_id');
+    return /^OD[A-Z0-9]{6,}$/.test(orderId ?? '') ? { orderId, itemId } : null;
   }
 
-  function findCards() {
-    // 1. Modern Flipkart cards: links containing order_details, view-order, or order_id=
-    const orderAnchors = [...document.querySelectorAll('a[href*="order_details"], a[href*="view-order"], a[href*="order_id="]')];
-
-    // 2. Legacy/text fallback: nodes with "Order ID" in textContent
-    const textNodes = [...document.querySelectorAll('div,li,article,section')];
-    const textAnchors = textNodes.filter(n =>
-      /order\s*id/i.test(n.textContent || '') &&
-      ![...n.children].some(c => /order\s*id/i.test(c.textContent || '')));
-
-    const cards = [];
-    const seen = new Set();
-
-    for (const a of orderAnchors) {
-      let node = a;
-      // If the <a> doesn't contain a price or text, walk up slightly to find the card container
-      for (let d = 0; d < 4 && node.parentElement && node.parentElement.tagName !== 'BODY'; d++) {
-        if (/₹\s*\d+/.test(node.innerText || '')) break;
-        node = node.parentElement;
-      }
-      if (!seen.has(node)) {
-        seen.add(node);
-        cards.push(node);
-      }
-    }
-
-    for (const a of textAnchors) {
-      let node = a;
-      for (let d = 0; d < 8 && node.parentElement; d++) {
-        if (node.textContent.length > 40) break;
-        node = node.parentElement;
-      }
-      if (!seen.has(node) && !cards.some(c => c.contains(node) || node.contains(c))) {
-        seen.add(node);
-        cards.push(node);
-      }
-    }
-
-    return cards;
+  function money(raw) {
+    const match = raw.trim().match(/^(?:₹\s*)?(\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})*,\d{3})(?:\.(\d{1,2}))?$/);
+    if (!match) return null;
+    const value = Number(match[1].replaceAll(',', '')) * 100 + Number((match[2] ?? '').padEnd(2, '0'));
+    return Number.isSafeInteger(value) ? value : null;
   }
 
-  function parseCard(card) {
-    const text = card.innerText || '';
-
-    // 1. Order ID: href first (URL query param or path), then text
-    const href = card.getAttribute('href') || card.querySelector('a[href*="order"]')?.getAttribute('href') || '';
-    let id = null;
-    if (href) {
-      try {
-        const u = new URL(href, 'https://www.flipkart.com');
-        id = u.searchParams.get('order_id');
-        if (!id) {
-          const m = u.pathname.match(/(?:view-order|order_details)\/([A-Z0-9]+)/i);
-          if (m) id = m[1];
-        }
-      } catch {}
-      if (!id) {
-        id = href.match(/order_id=([A-Z0-9]+)/i)?.[1] || null;
-      }
-    }
-    if (!id) {
-      id = text.match(/order\s*id[:\s]*([A-Z0-9]{8,})/i)?.[1] || null;
-    }
-
-    // 2. Gross price: prefer explicit "Total/Amount Paid ₹..." or "₹...", fallback to "Total: <num>"
-    const rawGross =
-      text.match(/\b(?:total|amount paid)\s*[:\-]?\s*₹\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1]
-      ?? text.match(/₹\s*([\d,]+(?:\.\d{1,2})?)/)?.[1]
-      ?? text.match(/\b(?:total|amount paid)\s*:\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1];
-    const parsedGross = paise(rawGross);
-    const gross = parsedGross != null && parsedGross <= MAX_ORDER_PAISE ? parsedGross : null;
-
-    // 3. Refund:
-    const refund = paise(text.match(/refund(?:ed)?[:\s]*₹?\s*([\d,]+(?:\.\d{1,2})?)/i)?.[1]) ?? 0;
-
-    // 4. Date & confidence:
-    const { placedAt, confidence } = parseDate(text);
-
-    // 5. Item count: check explicit "N items", otherwise count product images, default 1
-    const itemsMatch = text.match(/\b(\d+)\s+items?\b/i);
-    const imgCount = typeof card.querySelectorAll === 'function' ? card.querySelectorAll('img').length : 0;
-    const itemCount = itemsMatch ? Math.max(1, parseInt(itemsMatch[1], 10)) : Math.max(1, imgCount);
-
-    if (!id || gross == null) {
-      errors.push({ code: 'CARD_UNPARSED', snippet: text.slice(0, 120) });
-      return null;
-    }
-
-    return {
-      orderId: id,
-      gross,
-      refund,
-      placedAt,
-      status: statusOf(text),
-      confidence,
-      itemCount,
-    };
-  }
-
-  let pages = 0;
-  while (pages < CFG.maxPages) {
-    const showMore = [...document.querySelectorAll('button,a,div[role="button"]')]
-      .find(el => /show more orders?|view more orders?|load more/i.test(el.innerText || ''));
-    if (!showMore) break;
-    showMore.click();
-    await new Promise(r => setTimeout(r, CFG.settleMs));
-    pages++;
-  }
-
-  const raw = findCards().map(parseCard).filter(Boolean);
-  const byId = new Map();
-  for (const r of raw) {
-    const prev = byId.get(r.orderId);
-    if (!prev) { byId.set(r.orderId, { ...r, sellerSplitCount: 1 }); continue; }
-    const isReplacementPair =
-      (prev.status === 'cancelled' && r.status === 'returned') ||
-      (prev.status === 'returned' && r.status === 'cancelled');
-    if (isReplacementPair) {
-      prev.gross = Math.max(prev.gross, r.gross);
-      prev.itemCount = Math.max(prev.itemCount || 1, r.itemCount || 1);
-    } else {
-      prev.gross += r.gross;
-      prev.sellerSplitCount += 1;
-      prev.itemCount = (prev.itemCount || 1) + (r.itemCount || 1);
-    }
-    prev.refund = Math.max(prev.refund, r.refund);
-  }
-
-  const orders = [];
-  for (const r of byId.values()) {
-    orders.push({
-      id: crypto.randomUUID(),
-      orderId: r.orderId,
-      platform: 'flipkart.com',
-      dedupeKey: await sha256Hex(`flipkart.com:${r.orderId}`),
-      placedAt: r.placedAt,
-      placedAtLocal: new Date(r.placedAt).toISOString(),
-      placedAtPrecision: 'datetime',
-      currency: 'INR',
-      grossAmountPaise: r.gross,
-      refundAmountPaise: r.refund,
-      netAmountPaise: r.gross - r.refund,
-      status: r.status,
-      counted: r.status !== 'cancelled',
-      sellerSplitCount: r.sellerSplitCount,
-      itemCount: r.itemCount || 1,
-      source: 'dom',
-      confidence: r.confidence,
-      scrapedAt: Date.now(),
-      lastStatusUpdate: Date.now(),
+  function amount(lines, label) {
+    const values = lines.flatMap((line, i) => {
+      const match = line.match(label);
+      return match ? [money(match[1] || lines[i + 1] || '')] : [];
     });
+    return values.length && values.every(value => value === values[0]) ? values[0] : null;
   }
-  return { orders, errors, pagesScraped: pages + 1 };
-})();
+
+  function placedDate(lines) {
+    const dates = lines.filter(line => /^(?:order date|(?:order )?placed on|ordered on)\b/i.test(line));
+    const timestamps = dates.map(line => {
+      const value = line.replace(/^(?:order date|(?:order )?placed on|ordered on)\s*:?\s*/i, '')
+        .replace(/^(?:mon|tue|wed|thu|fri|sat|sun),?\s+/i, '');
+      const dayFirst = value.match(/^(\d{1,2})\s+([a-z]{3,9}),?\s+(\d{4})$/i);
+      const monthFirst = value.match(/^([a-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})$/i);
+      if (!dayFirst && !monthFirst) return null;
+      const [, day, month, year] = dayFirst ?? [null, monthFirst[2], monthFirst[1], monthFirst[3]];
+      const index = 'january february march april may june july august september october november december'
+        .split(' ').findIndex(name => [name, name.slice(0, 3)].includes(month.toLowerCase()));
+      const date = new Date(Date.UTC(Number(year), index, Number(day)));
+      return index >= 0 && date.getUTCDate() === Number(day) ? date.getTime() : null;
+    });
+    return timestamps.length && timestamps.every(date => date === timestamps[0]) ? timestamps[0] : null;
+  }
+
+  function cardFor(anchor, id) {
+    const paid = id.itemId === null
+      ? /^(?:amount paid|order total paid|total paid)\b/i
+      : /^(?:item total|item amount paid|item price paid)\b/i;
+    let fallback = [];
+    let node = anchor;
+    for (let depth = 0; depth < 6 && node && !['BODY', 'MAIN', 'HTML'].includes(node.tagName); depth++) {
+      const others = [...node.querySelectorAll(links)].map(identity).filter(Boolean);
+      if (others.some(other => other.orderId !== id.orderId || other.itemId !== id.itemId)) break;
+      const lines = (node.innerText ?? '').split(/\n/).map(line => line.trim()).filter(Boolean);
+      if (lines.some(line => statuses.some(([pattern]) => pattern.test(line)) ||
+          /^(?:free )?replacement\b/i.test(line))) {
+        if (!fallback.length) fallback = lines;
+        if (lines.some(line => paid.test(line)) || node.matches('article,li,[data-order-id]')) return lines;
+      }
+      node = node.parentElement;
+    }
+    return fallback;
+  }
+
+  function readPage() {
+    const snapshot = [];
+    for (const anchor of document.querySelectorAll(links)) {
+      if (!anchor.getClientRects().length) continue;
+      const id = identity(anchor);
+      if (!id) {
+        errors.add('UNRECOGNIZED_ORDER_LINK');
+        continue;
+      }
+      const lines = cardFor(anchor, id);
+      snapshot.push([id, lines]);
+    }
+    return snapshot;
+  }
+
+  function capture(snapshot) {
+    const visibleOrders = new Set(snapshot.map(([id]) => id.orderId));
+    for (const [, id] of document.body.innerText.matchAll(/^(?:order id|order #)\s*[:#]?\s*(OD[A-Z0-9]+)/gim)) {
+      if (!visibleOrders.has(id.toUpperCase())) errors.add('UNSUPPORTED_ORDER_CARD');
+    }
+    for (const [{ orderId, itemId }, lines] of snapshot) {
+      const order = orders.get(orderId) ?? { orderId, lines: new Map(), conflict: false };
+      orders.set(orderId, order);
+      const replacement = lines.some(line => /^(?:free )?replacement\b/i.test(line));
+      const statusesSeen = statuses.filter(([pattern]) => lines.some(line => pattern.test(line)));
+      const status = statusesSeen.at(-1)?.[1] ?? (replacement ? 'replacement' : null);
+      const cancelled = status === 'cancelled';
+      // Order totals on item cards can repeat for each seller. Only read item-scoped labels there.
+      const chargeLabel = itemId
+        ? /^(?:item total|item amount paid|item price paid)\s*:?\s*(.*)$/i
+        : /^(?:amount paid|order total paid|total paid)\s*:?\s*(.*)$/i;
+      const refundLabel = itemId
+        ? /^(?:item refunded|item refund received|item refund completed)\s*:?\s*(.*)$/i
+        : /^(?:refunded|refund received|refund completed)\s*:?\s*(.*)$/i;
+      const charge = amount(lines, chargeLabel);
+      const refund = amount(lines, refundLabel);
+      const refundMentioned = lines.some(line => /\brefund(?:ed|s)?\b/i.test(line));
+      const explicitFree = replacement && (charge === 0 ||
+        lines.some(line => /^(?:free replacement|replacement at no extra cost)$/i.test(line)));
+      const voided = lines.some(line => /^(?:no payment was taken|payment not charged)$/i.test(line));
+      // A replacement label can describe either the free item or the original purchase.
+      // Cancellation alone does not establish that a charge was voided or refunded.
+      const cancelledWithoutBalance = (charge === 0 || (charge === null && voided)) && !refundMentioned;
+      const cancelledWithRefund = charge > 0 && refund === charge;
+      const uncertain = !status ||
+        (cancelled ? !(cancelledWithoutBalance || cancelledWithRefund)
+          : replacement ? !explicitFree || charge > 0 || refundMentioned
+          : charge === null || ((refundMentioned || status === 'returned') && refund === null) || refund > charge);
+      const line = {
+        key: itemId === null ? 'order' : `item:${itemId}`,
+        status, gross: cancelled || explicitFree ? 0 : charge,
+        refund: cancelled || explicitFree ? 0 : refund ?? 0,
+        placedAt: placedDate(lines), uncertain,
+      };
+      const prior = order.lines.get(line.key);
+      if (!prior) {
+        order.lines.set(line.key, line);
+      } else {
+        const dateConflict = prior.placedAt !== null && line.placedAt !== null && prior.placedAt !== line.placedAt;
+        const statusConflict = prior.status !== line.status;
+        order.conflict ||= dateConflict || statusConflict || prior.gross !== line.gross || prior.refund !== line.refund ||
+          prior.uncertain !== line.uncertain;
+        prior.placedAt ??= line.placedAt;
+      }
+    }
+  }
+
+  const control = () => [...document.querySelectorAll('button,a,[role="button"]')].find(el =>
+    el.getClientRects().length && (el.getAttribute('rel') === 'next' ||
+      /^(?:(?:show|view|load) more(?: orders?)?|next(?: page)?)$/i
+        .test((el.getAttribute('aria-label') || el.innerText || '').trim())) &&
+    !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+  const onOrdersPage = () => /^\/account\/orders\/?$/.test(location.pathname);
+  if (!onOrdersPage()) throw new Error('Open your Flipkart orders page first.');
+
+  const emptyHistory = () => /^(?:you have no orders(?: yet)?|no orders found)[.!]?$/im.test(document.body.innerText);
+  const wait = () => new Promise(resolve => setTimeout(resolve, Math.min(200, pageSettleMs)));
+  let snapshot = readPage();
+  const initialDeadline = Date.now() + pageTimeoutMs;
+  while (!snapshot.length && !emptyHistory() && Date.now() < initialDeadline) {
+    await wait();
+    if (!onOrdersPage()) throw new Error('The tab left Flipkart order history during the scan.');
+    snapshot = readPage();
+  }
+  let pagesScraped = 1;
+  capture(snapshot);
+  let next;
+  while ((next = control())) {
+    if (pagesScraped >= maxPages) { errors.add('PAGE_LIMIT'); break; }
+    if (next.tagName === 'A' && next.href && !next.getAttribute('href')?.startsWith('#')) {
+      errors.add('NAVIGATION_REQUIRED');
+      break;
+    }
+    const previous = JSON.stringify(snapshot);
+    next.click();
+    const deadline = Date.now() + pageTimeoutMs;
+    let changedAt = null;
+    let observed = previous;
+    do {
+      await wait();
+      if (!onOrdersPage()) throw new Error('The tab left Flipkart order history during the scan.');
+      snapshot = readPage();
+      const signature = JSON.stringify(snapshot);
+      if (signature !== observed) { observed = signature; changedAt = Date.now(); }
+      if (snapshot.length && observed !== previous && Date.now() - changedAt >= pageSettleMs) break;
+    } while (Date.now() < deadline);
+    if (!snapshot.length || observed === previous || Date.now() - changedAt < pageSettleMs) {
+      errors.add('PAGINATION_STALLED');
+      break;
+    }
+    pagesScraped++;
+    capture(snapshot);
+  }
+
+  if (!orders.size && !emptyHistory()) {
+    errors.add('NO_ORDER_CARDS');
+  }
+  const result = [...orders.values()].map(order => {
+    const lines = [...order.lines.values()];
+    const dates = new Set(lines.map(line => line.placedAt).filter(date => date !== null));
+    if (dates.size !== 1) errors.add('UNKNOWN_ORDER_DATE');
+    const incomplete = order.conflict || (lines.length > 1 && order.lines.has('order')) ||
+      lines.some(line => line.uncertain);
+    if (incomplete) errors.add('UNVERIFIED_ORDER');
+    return { orderId: order.orderId, lines, incomplete, placedAt: dates.size === 1 ? [...dates][0] : null,
+      dateConflict: dates.size > 1 };
+  });
+  return { orders: result, errors: [...errors], pagesScraped };
+}

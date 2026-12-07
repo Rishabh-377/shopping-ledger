@@ -1,39 +1,53 @@
 (() => {
-  (async () => {
-    if (document.getElementById('sl-overlay')) return;
-    const P = 'flipkart.com';
-    const store = await chrome.storage.local.get([
-      'overlayEnabled', 'overlayDismissedUntil', `aggregates:${P}`,
-    ]);
-    if (!store.overlayEnabled?.[P]) return;
-    if ((store.overlayDismissedUntil?.[P] ?? 0) > Date.now()) return;
-    const agg = store[`aggregates:${P}`];
-    if (!agg) return;
+  // The worker may inject this file again on navigation or when the badge is enabled.
+  if (globalThis.shoppingLedgerOverlay) return;
+  globalThis.shoppingLedgerOverlay = true;
+  const platform = 'flipkart.com';
+  const key = `aggregates:${platform}`;
+  const keys = ['overlayEnabled', 'overlayDismissedUntil', key];
+  const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
+  const host = document.createElement('div');
+  host.id = 'sl-overlay';
+  host.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:2147483647;font:13px/1.4 system-ui;background:#111;color:#fff;border-radius:10px;padding:10px 14px;box-shadow:0 4px 16px #0004;max-width:240px;';
+  const shadow = host.attachShadow({ mode: 'closed' });
+  const headline = document.createElement('strong');
+  const warning = document.createElement('div');
+  const dismiss = document.createElement('button');
+  dismiss.textContent = '✕';
+  dismiss.setAttribute('aria-label', 'Dismiss for seven days');
+  dismiss.style.cssText = 'margin-left:8px;background:none;border:0;color:inherit;cursor:pointer;';
+  warning.style.cssText = 'color:#fbbf24;font-size:11px;margin-top:4px;';
+  shadow.append(headline, dismiss, warning);
 
-    const rupees = p => '₹' + ((p || 0) / 100).toLocaleString('en-IN', { maximumFractionDigits: 0 });
-    const host = document.createElement('div');
-    host.id = 'sl-overlay';
-    host.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:2147483647;font:13px/1.4 -apple-system,Segoe UI,Roboto,sans-serif;background:#111;color:#fff;border-radius:10px;padding:10px 14px;box-shadow:0 4px 16px rgba(0,0,0,.25);max-width:240px;';
-
-    const refundLine = (agg.lifetime.refundPaise || 0) > 0
-      ? `<div style="font-size:11px;opacity:.7;margin-top:2px">includes ${rupees(agg.lifetime.refundPaise)} refunded</div>`
-      : '';
-
-    host.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
-        <strong>${rupees(agg.lifetime.netSpendPaise)} spent · ${agg.lifetime.ordersFulfilled} orders</strong>
-        <button id="sl-close" aria-label="Dismiss" style="background:none;border:0;color:#fff;opacity:.6;cursor:pointer;font-size:14px">✕</button>
-      </div>
-      ${refundLine}
-      ${agg.lastSyncStatus !== 'ok' ? '<div style="font-size:11px;color:#fbbf24;margin-top:4px">⚠ data may be stale</div>' : ''}
-      <div style="font-size:10px;opacity:.45;margin-top:6px">local only · never uploaded</div>`;
-    document.documentElement.appendChild(host);
-
-    host.querySelector('#sl-close').addEventListener('click', async () => {
+  async function refresh() {
+    const values = await chrome.storage.local.get(keys);
+    const agg = values[key];
+    if (!values.overlayEnabled?.[platform] || agg?.schemaVersion !== 2 ||
+        (values.overlayDismissedUntil?.[platform] ?? 0) > Date.now()) {
       host.remove();
+      return;
+    }
+    headline.textContent = `${money.format(agg.lifetime.netSpendPaise / 100)} verified · ${agg.lifetime.ordersFulfilled} fulfilled`;
+    const notes = [];
+    if (agg.unverifiedOrders) notes.push(`${agg.unverifiedOrders} orders excluded`);
+    if (agg.lastSyncStatus !== 'ok') notes.push(`scan ${agg.lastSyncStatus}`);
+    warning.textContent = notes.join(' · ');
+    warning.hidden = !notes.length;
+    if (!host.isConnected) document.documentElement.append(host);
+  }
+
+  const update = () => refresh().catch(error => console.warn('[shopping-ledger] badge unavailable', error));
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && keys.some(key => key in changes)) update();
+  });
+  dismiss.addEventListener('click', async () => {
+    try {
       const { overlayDismissedUntil = {} } = await chrome.storage.local.get('overlayDismissedUntil');
-      overlayDismissedUntil[P] = Date.now() + 7 * 24 * 3600 * 1000;
+      overlayDismissedUntil[platform] = Date.now() + 7 * 24 * 3600 * 1000;
       await chrome.storage.local.set({ overlayDismissedUntil });
-    });
-  })();
+    } catch (error) {
+      console.warn('[shopping-ledger] dismissal unavailable', error);
+    }
+  });
+  update();
 })();
